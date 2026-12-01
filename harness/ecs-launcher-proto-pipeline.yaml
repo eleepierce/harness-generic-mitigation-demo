@@ -224,6 +224,27 @@ pipeline:
                               --retention-in-days "$LOG_RETENTION_DAYS" \
                               || die "could not set retention on $LOG_GROUP"
                             log "retention set to $LOG_RETENTION_DAYS day(s)"
+                            # ---------- 1b. forward this log group to Springer ----------
+                            # CloudWatch -> Firehose -> telemetry gateway only ships log groups that have a
+                            # subscription filter. Before this step it was added by hand (redis-check only), so
+                            # every newer mitigation's logs stayed in CloudWatch. put-subscription-filter is
+                            # idempotent for the same filter name. Non-fatal: forwarding is observability, it
+                            # must never stop a mitigation, but say loudly when it is missing.
+                            SPRINGER_DESTINATION=arn:aws:logs:us-east-1:006335333094:destination:cwlogs-firehose-destination-dev-twilio
+                            # The destination has an Organization access policy, so a role is required: CloudWatch Logs
+                            # assumes it to deliver. It can only PutLogEvents to that destination (hand-made 08-20).
+                            SPRINGER_DELIVERY_ROLE=arn:aws:iam::547641909728:role/harness-poc-cwlogs-to-springer-test
+                            if aws logs put-subscription-filter \
+                                 --region "$REGION" \
+                                 --log-group-name "$LOG_GROUP" \
+                                 --filter-name to-telemetry-gateway \
+                                 --filter-pattern "" \
+                                 --destination-arn "$SPRINGER_DESTINATION" \
+                                 --role-arn "$SPRINGER_DELIVERY_ROLE"; then
+                              log "log group forwarded to Springer (filter to-telemetry-gateway)"
+                            else
+                              log "WARNING: could not add the Springer subscription filter; this run's logs will stay in CloudWatch only"
+                            fi
 
                             # ---------- 2. register task definition ----------
                             # Container contract: ENTRYPOINT is baked into the image
@@ -284,6 +305,8 @@ pipeline:
                               --task-definition "$TASK_DEF_ARN" \
                               --launch-type FARGATE \
                               --count 1 \
+                              --started-by "<+pipeline.executionId>" \
+                              --tags "key=ticket,value=$MITIGATION_TICKET" "key=harness_execution,value=<+pipeline.executionId>" "key=operator,value=<+pipeline.triggeredBy.email>" \
                               --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=DISABLED}" \
                               --output json > /tmp/runtask.json 2> /tmp/runtask.err
                             if [ $? -ne 0 ]; then
