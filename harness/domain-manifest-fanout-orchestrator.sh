@@ -33,15 +33,22 @@
 # fan-out-orchestrator.sh.
 set -euo pipefail
 
-PROJECT="reliability_engineering"
-ORG="cloudnativeplatform"
+# Project was renamed from reliability_engineering (now 404) - override with HARNESS_PROJECT.
+PROJECT="${HARNESS_PROJECT:-reliability_engineering_domain}"
+ORG="${HARNESS_ORG:-cloudnativeplatform}"
 PIPELINE_ID="rungenericmitigationdemo"
 
 usage() {
   cat >&2 <<EOF
-Usage: $0 <manifest-file> <environment> <target_host> <target_port> [ticket_id] \\
+Usage: $0 [--plan] [--canary] [--approve] <manifest-file> <environment> <target_host> <target_port> [ticket_id] \\
        [image] [docker_connector] [k8s_connector] [db_user] [db_password_secret] \\
        [image_fully_qualified] [verifier_image] [verifier_connector]
+
+Rollout controls (all opt-in, mirroring owl-ec2's --dry-run / --canary / per-batch confirm):
+  --plan     print the rollout (canary cell, rings, approval points) and exit. Triggers nothing.
+  --canary   run exactly one cell (first cell of the lowest ring) alone first; stop if it fails.
+  --approve  require an operator "y" on stdin before each stage after the first. Anything else,
+             including EOF, declines and halts (fail closed). Omit for read-only mitigations.
 
 target_host/target_port: the real mitigation target every cell invocation runs against
   in this prototype (see header comment - there's no real per-cell target to resolve
@@ -56,6 +63,17 @@ elsewhere in this repo's README/prior executions - override if yours differ.
 EOF
   exit 1
 }
+
+PLAN=false; CANARY=false; APPROVE=false
+while [[ $# -gt 0 && "$1" == --* ]]; do
+  case "$1" in
+    --plan) PLAN=true ;;
+    --canary) CANARY=true ;;
+    --approve) APPROVE=true ;;
+    *) echo "Unknown option: $1" >&2; usage ;;
+  esac
+  shift
+done
 
 [[ $# -ge 4 ]] || usage
 
@@ -80,13 +98,13 @@ EXPAND_SCRIPT="${SCRIPT_DIR}/expand-domain-manifest.sh"
 EXPANDED="$("$EXPAND_SCRIPT" "$MANIFEST_FILE" "$ENVIRONMENT")"
 [[ -n "$EXPANDED" ]] || { echo "No cells expanded for environment '${ENVIRONMENT}' - nothing to do." >&2; exit 1; }
 
-RINGS=($(echo "$EXPANDED" | cut -f1 | sort -un))
-echo "=== Expanded ${ENVIRONMENT}: ${#RINGS[@]} ring(s): ${RINGS[*]} ==="
+echo "=== Expanded ${ENVIRONMENT}: $(echo "$EXPANDED" | cut -f1 | sort -un | wc -l | tr -d ' ') ring(s), $(echo "$EXPANDED" | wc -l | tr -d ' ') cell(s) ==="
 
 trigger_and_poll_ring() {
   local ring="$1"
-  local ring_lines
-  ring_lines="$(echo "$EXPANDED" | awk -F'\t' -v r="$ring" '$1 == r')"
+  local ring_lines="$2"
+  local ring_tag="ring${ring}"
+  [[ "$ring" == "canary" ]] && ring_tag="canary"
 
   local cell_names=() cell_regions=() exec_ids=() final_status=()
   while IFS=$'\t' read -r _ cname cregion; do
@@ -99,11 +117,21 @@ trigger_and_poll_ring() {
   echo "=== Ring ${ring}: triggering ${n} cell(s) in parallel ==="
 
   local env_json
-  env_json=$(printf '{"TARGET_HOST":"%s","TARGET_PORT":"%s","DB_USER":"%s","DB_PASSWORD":"__MITIGATION_SECRET__"}' \
-    "$TARGET_HOST" "$TARGET_PORT" "$DB_USER")
+  if [[ -n "${ENV_JSON:-}" ]]; then
+    env_json="$ENV_JSON"   # override: lets a non-DB mitigation (e.g. redis-check) supply its own env
+  else
+    env_json=$(printf '{"TARGET_HOST":"%s","TARGET_PORT":"%s","DB_USER":"%s","DB_PASSWORD":"__MITIGATION_SECRET__"}' \
+      "$TARGET_HOST" "$TARGET_PORT" "$DB_USER")
+  fi
+
+  # Optional trust-anchor override (public key, base64 PEM) for sandbox-signed images.
+  local extra_inputs=()
+  if [[ -n "${COSIGN_PUBLIC_KEY_B64:-}" ]]; then
+    extra_inputs=(--input "cosign_public_key_b64=${COSIGN_PUBLIC_KEY_B64}")
+  fi
 
   for i in "${!cell_names[@]}"; do
-    local label="ring${ring}/${cell_names[$i]}/${cell_regions[$i]}"
+    local label="${ring_tag}/${cell_names[$i]}/${cell_regions[$i]}"
     local trigger_json
     trigger_json=$(harness execute pipeline "$PIPELINE_ID" --project "$PROJECT" --org "$ORG" \
       --input "image=${IMAGE}" \
@@ -116,6 +144,7 @@ trigger_and_poll_ring() {
       --input "verifier_connector=${VERIFIER_CONNECTOR}" \
       --input "environment=${ENVIRONMENT}" \
       --input "ticket_id=${TICKET_ID}" \
+      ${extra_inputs[@]+"${extra_inputs[@]}"} \
       --format json)
     local eid
     eid=$(echo "$trigger_json" | python3 -c "import json,sys; print(json.load(sys.stdin)['uuid'])")
@@ -148,7 +177,7 @@ trigger_and_poll_ring() {
 
   local ring_ok=true
   for i in "${!cell_names[@]}"; do
-    local label="ring${ring}/${cell_names[$i]}/${cell_regions[$i]}"
+    local label="${ring_tag}/${cell_names[$i]}/${cell_regions[$i]}"
     printf "  %-30s %-10s execution=%s\n" "$label" "${final_status[$i]}" "${exec_ids[$i]}"
     [[ "${final_status[$i]}" == "Success" ]] || ring_ok=false
   done
@@ -156,16 +185,75 @@ trigger_and_poll_ring() {
   $ring_ok
 }
 
-for ring in "${RINGS[@]}"; do
-  if ! trigger_and_poll_ring "$ring"; then
+# --- Stage list: optional canary (one cell, alone), then each ring (minus the canary cell). ---
+CANARY_LINE=""
+if $CANARY; then
+  CANARY_LINE="$(echo "$EXPANDED" | sort -s -n -k1,1 | head -n 1)"
+  EXPANDED="$(echo "$EXPANDED" | sort -s -n -k1,1 | tail -n +2)"
+fi
+RINGS=()
+if [[ -n "$EXPANDED" ]]; then
+  RINGS=($(echo "$EXPANDED" | cut -f1 | sort -un))
+fi
+
+print_plan() {
+  local stage=0 r n
+  echo ""
+  echo "=== Rollout plan (${ENVIRONMENT}) ==="
+  if $CANARY; then
+    stage=$((stage + 1))
+    echo "  stage ${stage}: CANARY  1 cell   $(echo "$CANARY_LINE" | awk -F'\t' '{print "ring"$1"/"$2"/"$3}')"
+  fi
+  for r in ${RINGS[@]+"${RINGS[@]}"}; do
+    n=$(echo "$EXPANDED" | awk -F'\t' -v r="$r" '$1 == r' | wc -l | tr -d ' ')
+    stage=$((stage + 1))
+    if $APPROVE && [[ $stage -gt 1 ]]; then echo "           -- operator approval required --"; fi
+    echo "  stage ${stage}: ring ${r}  ${n} cell(s) in parallel"
+  done
+  echo "  on any stage failure: halt before the next stage (no rollback)"
+  $APPROVE || echo "  approvals: none (--approve not set; appropriate for read-only mitigations only)"
+}
+
+approve_next() {
+  local what="$1" ans=""
+  printf '\n>>> Approve %s? [y/N] ' "$what" >&2
+  read -r ans || ans=""
+  case "$ans" in
+    y|Y|yes|YES) echo "  approved." ;;
+    *) echo ""; echo "APPROVAL_DECLINED: halting before ${what}. Nothing further was triggered."; exit 2 ;;
+  esac
+}
+
+print_plan
+if $PLAN; then echo ""; echo "(--plan: nothing triggered.)"; exit 0; fi
+
+STAGES_RUN=0
+if $CANARY; then
+  echo ""
+  echo "=== Canary: one cell, alone ==="
+  if ! trigger_and_poll_ring "canary" "$CANARY_LINE"; then
+    echo ""
+    echo "CANARY_FAILED: stopping before any ring runs. Nothing else was triggered."
+    exit 1
+  fi
+  STAGES_RUN=1
+fi
+
+for ring in ${RINGS[@]+"${RINGS[@]}"}; do
+  if $APPROVE && [[ $STAGES_RUN -gt 0 ]]; then
+    approve_next "ring ${ring}"
+  fi
+  ring_lines="$(echo "$EXPANDED" | awk -F'\t' -v r="$ring" '$1 == r')"
+  if ! trigger_and_poll_ring "$ring" "$ring_lines"; then
     echo ""
     echo "RING_FAILED: ring ${ring} did not fully succeed - stopping before the next ring."
     echo "(No rollback attempted: these are stateless reachability checks, nothing to revert."
     echo " A real deploy-shaped mitigation riding DO's orchestrator would roll back here instead.)"
     exit 1
   fi
+  STAGES_RUN=$((STAGES_RUN + 1))
   echo "=== Ring ${ring}: all cells succeeded, proceeding ==="
 done
 
 echo ""
-echo "FAN_OUT_OK: all rings, all cells succeeded, in order (${RINGS[*]})"
+echo "FAN_OUT_OK: canary=${CANARY} approve=${APPROVE}, all stages succeeded, in order (${RINGS[*]-})"
