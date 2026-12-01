@@ -176,7 +176,10 @@ pipeline:
                             IMAGE="547641909728.dkr.ecr.us-east-1.amazonaws.com/harness-poc/$MITIGATION_NAME@$IMAGE_DIGEST"
                             EXEC_ROLE_ARN=arn:aws:iam::547641909728:role/harness-poc-mitigation-exec
                             TASK_ROLE_ARN="arn:aws:iam::547641909728:role/harness-poc-mitigation-$MITIGATION_NAME"
-                            LOG_GROUP="/ecs/harness-poc-mitigation/$MITIGATION_NAME"
+                            # PLATSRE-2482: the log group's last segment must equal the service name the entrypoint's
+                            # marker line sets (generic-mitigation-NAME). The gateway applies the marker's service.name
+                            # only to the CloudWatch batch that contains it; later batches fall back to this segment.
+                            LOG_GROUP="/ecs/harness-poc-mitigation/generic-mitigation-$MITIGATION_NAME"
                             log "mitigation=$MITIGATION_NAME image=$IMAGE"
                             log "execution role: $EXEC_ROLE_ARN"
                             log "task role:      $TASK_ROLE_ARN"
