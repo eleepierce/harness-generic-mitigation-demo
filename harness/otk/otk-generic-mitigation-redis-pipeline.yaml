@@ -1,0 +1,94 @@
+pipeline:
+  name: otk-generic-mitigation-redis
+  identifier: otkgenericmitigationredis
+  projectIdentifier: reliability_engineering_domain
+  orgIdentifier: cloudnativeplatform
+  tags:
+    owner: eleepierce
+    ticket: PLATSRE-1296
+    restored_from: reliability_engineering
+  stages:
+    - stage:
+        name: mitigation
+        identifier: mitigation
+        template:
+          templateRef: rungenericmitigation
+          # Repointed 2026-09-23: 2.6.0 -> 2.7.0. Same fourteen runtime inputs, so this
+          # is a version bump only. 2.7.0 hardens the cosign trust-anchor guard (an
+          # omitted cosign_public_key_b64 arrives as the literal two-character string
+          # "", which the old `[ -n ]` test accepted and then fed to base64 -d,
+          # handing cosign a 0-byte key file and a misleading "PEM decoding failed")
+          # and narrows the Springer log annotations from the whole pod to the
+          # mitigation container alone, keeping lite-engine's ~196 rows per run --
+          # which include the resolved step spec with account_key unmasked -- out of
+          # the shared ClickHouse table.
+          versionLabel: "3.0.0"
+          templateInputs:
+            type: Custom
+            variables:
+              - name: image
+                type: String
+                value: 018537234677.dkr.ecr.us-east-1.amazonaws.com/github.com/twilio-internal/harness-otk-poc/otk-mitigation-redis-check:1.0.0-55
+              - name: image_fully_qualified
+                type: String
+                value: 018537234677.dkr.ecr.us-east-1.amazonaws.com/github.com/twilio-internal/harness-otk-poc/otk-mitigation-redis-check:1.0.0-55
+              - name: docker_connector
+                type: String
+                value: otkpocecrirsa
+              - name: k8s_connector
+                type: String
+                value: harnessotkpocdelegatek8s
+              - name: k8s_namespace
+                type: String
+                value: harness-otk-poc
+              - name: harness_image_connector
+                type: String
+                value: otkecrharnessimagesfixed
+              - name: env_json
+                type: String
+                value: <+input>
+              - name: secret_identifier
+                type: String
+                value: otkPocRedisPassword
+              - name: verifier_image
+                type: String
+                value: github.com/twilio-internal/harness-otk-poc/otk-mitigation-verifier:1.0.0-55
+              - name: verifier_connector
+                type: String
+                value: otkecrregistry
+              - name: environment
+                type: String
+                value: <+input>
+              - name: cosign_public_key_b64
+                type: String
+                value: ""
+              - name: ticket_id
+                type: String
+                value: <+input>
+              # Reconciled 2026-09-23: these are optional in the template (<+input>.default("")),
+              # but a variable ABSENT here does not get its default -- Harness passes the literal
+              # two-character string "" instead, which defeats every [ -n ] guard downstream.
+              # Declaring them explicitly is what makes the default actually apply.
+              - name: target_role
+                type: String
+                value: <+input>
+                # Was "", which is not overridable at trigger time, so the only way to
+                # get a role onto the invocation marker was to smuggle a second
+                # MITIGATION_TARGET_ROLE key inside env_json -- where the wrapper decodes
+                # it and it silently beats the template's own export. Run 12 carried both
+                # at once: MITIGATION_TARGET_ROLE="\"\"" from the template variable and
+                # MITIGATION_TARGET_ROLE=springer-proof-260 from env_json. That made the
+                # marker look correct while the dedicated variable was in fact broken,
+                # which is exactly how the "target_role works on OTK" claim survived as
+                # long as it did.
+                #
+                # As <+input> the caller passes the role directly and MUST drop the
+                # duplicate key from env_json -- leaving it there would keep overriding
+                # this and re-hide any future breakage.
+              # --- added by the 2.7.0 -> 2.9.0 repoint ---
+              - name: mesh_sidecar
+                type: String
+                value: "false"
+                # Opt-in Istio sidecar added in 2.8.0; must be explicit because an absent
+                # optional input arrives as a literal quoted string (invalid label value).
+                # "false" preserves the previous behaviour.

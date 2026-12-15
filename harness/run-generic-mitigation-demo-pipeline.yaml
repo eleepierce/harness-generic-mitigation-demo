@@ -1,16 +1,19 @@
 pipeline:
   name: run-generic-mitigation-demo
   identifier: rungenericmitigationdemo
-  projectIdentifier: reliability_engineering
+  projectIdentifier: reliability_engineering_domain
   orgIdentifier: cloudnativeplatform
-  tags: {}
+  tags:
+    owner: eleepierce
+    ticket: PLATSRE-1296
+    restored_from: reliability_engineering
   stages:
     - stage:
         name: mitigation
         identifier: mitigation
         template:
           templateRef: rungenericmitigation
-          versionLabel: 2.1.0
+          versionLabel: 3.0.0
           templateInputs:
             type: Custom
             variables:
@@ -26,16 +29,18 @@ pipeline:
               - name: k8s_connector
                 type: String
                 value: <+input>
+              - name: k8s_namespace
+                type: String
+                value: default
+              - name: harness_image_connector
+                type: String
+                value: ""
               - name: env_json
                 type: String
                 value: <+input>
-                # Caller (e.g. domain-manifest-fanout-orchestrator.sh) constructs this, e.g.:
-                # {"TARGET_HOST": "...", "TARGET_PORT": "3306", "DB_USER": "admin",
-                #  "DB_PASSWORD": "__MITIGATION_SECRET__"}
               - name: secret_identifier
                 type: String
                 value: <+input>
-                # e.g. harnessPocDbPasswordV2
               - name: verifier_image
                 type: String
                 value: <+input>
@@ -44,9 +49,16 @@ pipeline:
                 value: <+input>
               - name: environment
                 type: String
-                value: <+input>
-                # dev|stage|prod - unrelated to ticket_id
+                value: <+input>.allowedValues(dev,stage,prod)
               - name: ticket_id
                 type: String
                 value: <+input>
-                # Always optional, matching SSM; format-checked (Jira/inc-/pd-) if provided
+              - name: target_role
+                type: String
+                value: ""
+              - name: mesh_sidecar
+                type: String
+                value: "false"
+              - name: cosign_public_key_b64
+                type: String
+                value: <+input>.default("")
