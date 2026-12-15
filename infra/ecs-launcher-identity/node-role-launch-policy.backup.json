@@ -1,0 +1,77 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "LaunchShortLivedMitigationTasks",
+            "Effect": "Allow",
+            "Action": [
+                "ecs:RegisterTaskDefinition",
+                "ecs:DeregisterTaskDefinition",
+                "ecs:DescribeTaskDefinition",
+                "ecs:RunTask",
+                "ecs:StopTask",
+                "ecs:DescribeTasks",
+                "ecs:ListTasks",
+                "ecs:DescribeClusters"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "PassTaskRolesToEcsOnly",
+            "Effect": "Allow",
+            "Action": "iam:PassRole",
+            "Resource": "arn:aws:iam::547641909728:role/harness-poc-mitigation-*",
+            "Condition": {
+                "StringEquals": {
+                    "iam:PassedToService": "ecs-tasks.amazonaws.com"
+                }
+            }
+        },
+        {
+            "Sid": "MitigationTaskLogs",
+            "Effect": "Allow",
+            "Action": [
+                "logs:CreateLogGroup",
+                "logs:DescribeLogGroups",
+                "logs:DescribeLogStreams",
+                "logs:GetLogEvents",
+                "logs:PutRetentionPolicy"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "TagTasksAtRunTask",
+            "Effect": "Allow",
+            "Action": "ecs:TagResource",
+            "Resource": "arn:aws:ecs:us-east-1:547641909728:task/harness-poc-mitigation/*",
+            "Condition": {
+                "StringEquals": {
+                    "ecs:CreateAction": "RunTask"
+                }
+            }
+        },
+        {
+            "Sid": "ForwardMitigationLogsToSpringer",
+            "Effect": "Allow",
+            "Action": [
+                "logs:PutSubscriptionFilter",
+                "logs:DescribeSubscriptionFilters"
+            ],
+            "Resource": [
+                "arn:aws:logs:us-east-1:547641909728:log-group:/ecs/harness-poc-mitigation/*",
+                "arn:aws:logs:us-east-1:006335333094:destination:cwlogs-firehose-destination-dev-twilio"
+            ]
+        },
+        {
+            "Sid": "PassSpringerDeliveryRoleToLogsOnly",
+            "Effect": "Allow",
+            "Action": "iam:PassRole",
+            "Resource": "arn:aws:iam::547641909728:role/harness-poc-cwlogs-to-springer-test",
+            "Condition": {
+                "StringEquals": {
+                    "iam:PassedToService": "logs.amazonaws.com"
+                }
+            }
+        }
+    ]
+}
