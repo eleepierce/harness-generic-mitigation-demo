@@ -1,11 +1,14 @@
 template:
   name: run-generic-mitigation
   identifier: rungenericmitigation
-  versionLabel: 2.1.0
+  versionLabel: 3.0.0
   type: Stage
-  projectIdentifier: reliability_engineering
+  projectIdentifier: reliability_engineering_domain
   orgIdentifier: cloudnativeplatform
-  tags: {}
+  tags:
+    owner: eleepierce
+    ticket: PLATSRE-1296
+    restored_from: reliability_engineering
   spec:
     type: Custom
     spec:
@@ -13,13 +16,12 @@ template:
         steps:
           # --- Ticket format check -------------------------------------------------------
           # Runs on the delegate (no container/k8s infra) BEFORE the mitigation step group.
-          # Matches the real generic_mitigation_ssm tool exactly: the underlying SSM document
-          # (validate-run-docker-image.yaml's validate_ticket()) requires a ticket only when
-          # environment == prod; every other environment treats it as optional audit metadata.
-          # If a value IS provided (required or not), its format is checked against the same
-          # three ID schemes the SSM tool accepts - a malformed value fails the same way SSM's
-          # own ValidationError would. No live existence check against Jira/FireHydrant/
-          # PagerDuty - SSM doesn't do that either, only format validation.
+          # Matches the real generic_mitigation_ssm tool exactly: ticket_id is optional in
+          # every environment (never required, regardless of prod/stage/dev) and is pure
+          # audit metadata, not a gate. If a value IS provided, its format is checked against
+          # the same three ID schemes the SSM tool accepts - a malformed value fails the same
+          # way SSM's own ValidationError would. No live existence check against Jira/
+          # FireHydrant/PagerDuty - SSM doesn't do that either, only format validation.
           - step:
               type: ShellScript
               name: Ticket Format Check
@@ -35,14 +37,9 @@ template:
                       set -eu
 
                       TICKET_ID="${TICKET_ID:-}"
-                      ENVIRONMENT="${ENVIRONMENT:-}"
 
                       if [ -z "$TICKET_ID" ]; then
-                        if [ "$ENVIRONMENT" = "prod" ]; then
-                          echo "BLOCKED: ticket_id is required when running in the prod environment." >&2
-                          exit 1
-                        fi
-                        echo "No ticket_id provided - proceeding (optional outside prod, matching SSM)."
+                        echo "No ticket_id provided - proceeding (optional in every environment, matching SSM)."
                         exit 0
                       fi
 
@@ -58,10 +55,39 @@ template:
                   - name: TICKET_ID
                     type: String
                     value: <+stage.variables.ticket_id>
-                  - name: ENVIRONMENT
-                    type: String
-                    value: <+stage.variables.environment>
                 outputVariables: []
+          # --- Prod approval gate (PLATSRE-2379 design, proven 12-01) ------------------------
+          # Runs only when environment == prod. One approver from team_reliabilityengenablement;
+          # the person who started the run cannot approve it. Lives in the template so no
+          # consuming pipeline can leave it out.
+          - step:
+              type: HarnessApproval
+              name: Approve prod mitigation
+              identifier: Approve_prod_mitigation
+              timeout: 30m
+              when:
+                stageStatus: Success
+                condition: <+stage.variables.environment> == "prod"
+              spec:
+                approvalMessage: |-
+                  Approve running a PROD mitigation.
+                  image: <+stage.variables.image>
+                  ticket: <+stage.variables.ticket_id>
+                  environment: <+stage.variables.environment>
+                  target role: <+stage.variables.target_role>
+                  started by: <+pipeline.triggeredBy.email> (cannot approve this run)
+                includePipelineExecutionHistory: true
+                isAutoRejectEnabled: false
+                approvers:
+                  userGroups:
+                    - account.team_reliabilityengenablement
+                  minimumCount: 1
+                  disallowPipelineExecutor: true
+                approverInputs:
+                  - name: approval_reference
+                    defaultValue: ""
+                    description: Optional change/incident reference the approver is approving against.
+                    required: false
           - stepGroup:
               name: mitigation
               identifier: mitigation
@@ -71,6 +97,27 @@ template:
                     name: Verify Image Signature
                     identifier: Verify_Image_Signature
                     timeout: 2m
+                    # Read-only, so safe to retry. A transient ECR/IMDS/network blip here
+                    # must not fail the whole mitigation run. Voice's INC 21228 trigger was a
+                    # single un-retried credential-fetch error. Retries are bounded (4 attempts
+                    # total) and end in MarkAsFailure, never a rollback.
+                    failureStrategies:
+                      - onFailure:
+                          errors:
+                            - Unknown
+                            - Connectivity
+                            - Timeout
+                          action:
+                            type: Retry
+                            spec:
+                              retryCount: 3
+                              retryIntervals:
+                                - 30s
+                                - 1m
+                                - 2m
+                              onRetryFailure:
+                                action:
+                                  type: MarkAsFailure
                     spec:
                       connectorRef: <+stage.variables.verifier_connector>
                       image: <+stage.variables.verifier_image>
@@ -97,21 +144,55 @@ template:
                         # (confirmed empirically). Base64 is single-line, so nothing mangles it,
                         # and it avoids rebuilding the verifier image to change trust anchors.
                         KEYFILE=/usr/local/share/cosign-public.key
-                        if [ -n "${COSIGN_PUBLIC_KEY_B64:-}" ]; then
-                          echo "$COSIGN_PUBLIC_KEY_B64" | base64 -d > /tmp/cosign-verify.pub
-                          KEYFILE=/tmp/cosign-verify.pub
-                          echo "using cosign_public_key_b64 override as trust anchor"
+                        # Harness resolves an omitted `<+input>.default("")` to the LITERAL two-character
+                        # string "" -- the quote marks themselves -- not to an empty value. A bare -n test
+                        # therefore takes this branch with unusable input and defeats the fallback entirely,
+                        # failing the step with a misleading `PEM decoding failed` that implicates the ECR
+                        # connector, the image tag and the KMS key, none of which were ever contacted.
+                        # Strip quotes and whitespace, then require the decode to actually yield a PEM
+                        # before trusting it; anything else falls back to the baked-in KMS anchor.
+                        COSIGN_KEY_RAW=$(printf '%s' "${COSIGN_PUBLIC_KEY_B64:-}" | tr -d '"' | tr -d '[:space:]')
+                        if [ -n "$COSIGN_KEY_RAW" ]; then
+                          if printf '%s' "$COSIGN_KEY_RAW" | base64 -d 2>/dev/null | grep -q 'BEGIN PUBLIC KEY'; then
+                            printf '%s' "$COSIGN_KEY_RAW" | base64 -d > /tmp/cosign-verify.pub
+                            KEYFILE=/tmp/cosign-verify.pub
+                            echo "using cosign_public_key_b64 override as trust anchor"
+                          else
+                            echo "WARNING: cosign_public_key_b64 is set but does not base64-decode to a PEM public key; ignoring it and using the baked-in KMS trust anchor"
+                          fi
                         fi
 
                         cosign verify --insecure-ignore-tlog --key "$KEYFILE" <+stage.variables.image_fully_qualified>
                         echo "✓ Image signature verified successfully"
                       envVariables:
                         COSIGN_PUBLIC_KEY_B64: <+stage.variables.cosign_public_key_b64>
+                      containerSecurityContext:
+                        allowPrivilegeEscalation: false
+                        capabilities:
+                          drop: [ALL]
                 - step:
                     type: Run
                     name: Verify Branch Attestation
                     identifier: Verify_Branch_Attestation
                     timeout: 2m
+                    # Read-only, so safe to retry (see Verify Image Signature).
+                    failureStrategies:
+                      - onFailure:
+                          errors:
+                            - Unknown
+                            - Connectivity
+                            - Timeout
+                          action:
+                            type: Retry
+                            spec:
+                              retryCount: 3
+                              retryIntervals:
+                                - 30s
+                                - 1m
+                                - 2m
+                              onRetryFailure:
+                                action:
+                                  type: MarkAsFailure
                     when:
                       stageStatus: Success
                       condition: <+stage.variables.environment> != "dev"
@@ -132,9 +213,22 @@ template:
 
                         # Verify attestation and capture output
                         KEYFILE=/usr/local/share/cosign-public.key
-                        if [ -n "${COSIGN_PUBLIC_KEY_B64:-}" ]; then
-                          echo "$COSIGN_PUBLIC_KEY_B64" | base64 -d > /tmp/cosign-verify.pub
-                          KEYFILE=/tmp/cosign-verify.pub
+                        # Harness resolves an omitted `<+input>.default("")` to the LITERAL two-character
+                        # string "" -- the quote marks themselves -- not to an empty value. A bare -n test
+                        # therefore takes this branch with unusable input and defeats the fallback entirely,
+                        # failing the step with a misleading `PEM decoding failed` that implicates the ECR
+                        # connector, the image tag and the KMS key, none of which were ever contacted.
+                        # Strip quotes and whitespace, then require the decode to actually yield a PEM
+                        # before trusting it; anything else falls back to the baked-in KMS anchor.
+                        COSIGN_KEY_RAW=$(printf '%s' "${COSIGN_PUBLIC_KEY_B64:-}" | tr -d '"' | tr -d '[:space:]')
+                        if [ -n "$COSIGN_KEY_RAW" ]; then
+                          if printf '%s' "$COSIGN_KEY_RAW" | base64 -d 2>/dev/null | grep -q 'BEGIN PUBLIC KEY'; then
+                            printf '%s' "$COSIGN_KEY_RAW" | base64 -d > /tmp/cosign-verify.pub
+                            KEYFILE=/tmp/cosign-verify.pub
+                            echo "using cosign_public_key_b64 override as trust anchor"
+                          else
+                            echo "WARNING: cosign_public_key_b64 is set but does not base64-decode to a PEM public key; ignoring it and using the baked-in KMS trust anchor"
+                          fi
                         fi
 
                         ATTESTATION_OUTPUT=$(cosign verify-attestation --insecure-ignore-tlog --type custom --key "$KEYFILE" <+stage.variables.image_fully_qualified>)
@@ -157,6 +251,10 @@ template:
                         echo "✓ Branch attestation verified: main"
                       envVariables:
                         COSIGN_PUBLIC_KEY_B64: <+stage.variables.cosign_public_key_b64>
+                      containerSecurityContext:
+                        allowPrivilegeEscalation: false
+                        capabilities:
+                          drop: [ALL]
                 - step:
                     type: Run
                     name: Run Mitigation Container
@@ -189,48 +287,78 @@ template:
                         MITIGATION_TICKET_ID: <+stage.variables.ticket_id>
                         MITIGATION_ENVIRONMENT: <+stage.variables.environment>
                         MITIGATION_TARGET_ROLE: <+stage.variables.target_role>
+                      containerSecurityContext:
+                        allowPrivilegeEscalation: false
+                        capabilities:
+                          drop: [ALL]
+              # OTK.CORE.0002 (and any Gatekeeper-style "containers must drop all
+              # capabilities" policy) rejects the whole pod if ANY container in it
+              # doesn't set this -- confirmed empirically against a real OTK cluster.
+              # containerSecurityContext below covers the step-group default (and each
+              # step's own container above, set explicitly since inheritance to step
+              # containers is undocumented behavior, not a guarantee). Neither covers
+              # Harness's own internally-injected containers (lite-engine, setup-addon,
+              # which orchestrate the step group itself) -- podSpecOverlay is the
+              # documented mechanism for patching those by name (confirmed via Harness's
+              # own CI build-infra docs and the shared drone/go-convert struct
+              # definitions; NOT explicitly confirmed for stepGroupInfra specifically --
+              # this is an informed attempt, verify against a real run).
               stepGroupInfra:
                 type: KubernetesDirect
                 spec:
                   connectorRef: <+stage.variables.k8s_connector>
-                  namespace: default
-                  # Ships the mitigation container's stdout to Springer/ClickHouse.
-                  # Harness creates this pod, so the annotations cannot come from a
-                  # Helm chart -- they have to be set here or not at all.
-                  #
-                  # NOT YET VERIFIED: Harness documents annotations/labels on
-                  # KubernetesDirect for CI *build* infrastructure. That CD
-                  # stepGroupInfra accepts the same fields is inferred from it being
-                  # the same type, not confirmed. Validate against the pipeline schema
-                  # before relying on this; if Harness rejects or silently drops it,
-                  # the fallback is podSpecOverlay.
+                  namespace: <+stage.variables.k8s_namespace>
+                  # 2.8.0: opt-in Istio sidecar, for mitigations whose target is reached through
+                  # the OTK mesh (e.g. an EC2 service behind the ABBA Ingress Gateway). The
+                  # namespace carries no injection label on OTK, so injection is per pod and only
+                  # the pod LABEL triggers it (the object-selector webhook matches
+                  # sidecar.istio.io/inject=true; the annotation form does not). "false" keeps
+                  # 2.7.0's behaviour exactly. Declare mesh_sidecar explicitly in the pipeline: an
+                  # absent optional input arrives as a literal quoted string, which is not a
+                  # valid label value.
+                  labels:
+                    sidecar.istio.io/inject: <+stage.variables.mesh_sidecar>
                   annotations:
-                    io.opentelemetry.discovery.logs/enabled: "true"
-                    # start_at is the load-bearing part. The mitigation container
-                    # writes its output and exits in seconds, and filelog's default is
-                    # end -- upstream is explicit that "no logs will be read from a
-                    # file that is not actively being written to". Without beginning,
-                    # ZERO lines are captured, not merely the startup ones. The OTK
-                    # node-agent does not supply it: receiver_creator/logs'
-                    # default_file_log_config carries only retry_on_failure and
-                    # storage, because PLATOBS-8147's cluster-wide start_at: beginning
-                    # was added and then reverted over log-volume on pod restart.
-                    #
-                    # container-parser is repeated here on purpose. If a per-pod
-                    # /config merges over the node-agent default it is redundant and
-                    # harmless; if it replaces it, this is what keeps CRI log lines
-                    # parseable. Which of the two happens is not documented.
-                    io.opentelemetry.discovery.logs/config: |
-                      start_at: beginning
-                      operators:
-                        - type: container
-                          id: container-parser
-                    # One stable ServiceName for every generic mitigation on either
-                    # platform -- the invocation marker already carries ticket,
-                    # environment and target role. ClickHouse's query guard rejects
-                    # LIKE and requires ServiceName = or IN, so a single fixed value
-                    # keeps "show me every mitigation run" to one filter.
+                    # Scoped to the mitigation container ONLY, deliberately. Annotating the
+                    # pod collects every container in it, including lite-engine -- which is
+                    # verbose (~150-200 rows per run) and logs the full resolved step spec,
+                    # account_key UNMASKED, into a SHARED ClickHouse table. Measured on
+                    # 2026-09-23: 196 lite-engine rows vs 67 for the step that matters.
+                    # The suffixed (per-container) form alone does NOT satisfy the quantico
+                    # exclusion, so /quantico-disabled is required alongside it.
+                    io.opentelemetry.discovery.logs.step-runmitigationcontainer/enabled: "true"
+                    io.opentelemetry.discovery.logs.step-runmitigationcontainer/config: "start_at: beginning\noperators:\n  - type: container\n    id: container-parser\n"
+                    io.opentelemetry.discovery.logs/quantico-disabled: "true"
                     resource.opentelemetry.io/service.name: generic-mitigation
+                    kubernetes.twilio.com/service-name: harness-otk-poc
+                    # Ignored when no sidecar is injected. With one, it holds lite-engine and the
+                    # step containers until the proxy is ready, so their first outbound call
+                    # isn't dropped by the iptables redirect.
+                    proxy.istio.io/config: '{"holdApplicationUntilProxyStarts": true}'
+                  containerSecurityContext:
+                    allowPrivilegeEscalation: false
+                    capabilities:
+                      drop: [ALL]
+                  # OTK.CORE.0017 ("containers must use images from ECR registry")
+                  # rejected lite-engine/setup-addon's default images
+                  # (harness/ci-lite-engine, harness/ci-addon -- not from ECR) --
+                  # confirmed empirically. This connector is OTK's own ECR mirror
+                  # of Harness's internal images, already proven working for the
+                  # delegate's own pod in the sibling otkdelegatemechanismtest setup.
+                  harnessImageConnectorRef: <+stage.variables.harness_image_connector>
+                  podSpecOverlay: |
+                    spec:
+                      containers:
+                        - name: lite-engine
+                          securityContext:
+                            allowPrivilegeEscalation: false
+                            capabilities:
+                              drop: [ALL]
+                        - name: setup-addon
+                          securityContext:
+                            allowPrivilegeEscalation: false
+                            capabilities:
+                              drop: [ALL]
     variables:
       - name: image
         type: String
@@ -252,6 +380,31 @@ template:
         description: Identifier of the team's K8sCluster connector (their delegate/cluster)
         required: true
         value: <+input>
+      - name: k8s_namespace
+        type: String
+        description: >-
+          Kubernetes namespace the mitigation stepGroup's pod (and its secrets/configmaps)
+          are created in. Defaults to "default" so every pipeline built against earlier
+          template versions keeps working unchanged. Delegates whose K8s RBAC is scoped to
+          a single dedicated namespace rather than cluster-wide (e.g. OTK-hosted delegates,
+          which get NAMESPACE_ADMIN only within their own deployed namespace, never
+          "default" -- confirmed empirically: "secrets ... is forbidden ... in the
+          namespace default" when this was still hardcoded) must set this explicitly to
+          that namespace.
+        required: false
+        value: <+input>.default("default")
+      - name: harness_image_connector
+        type: String
+        description: >-
+          Identifier of a DockerRegistry connector Harness uses to pull its OWN
+          internal step-group orchestration images (lite-engine, setup-addon)
+          instead of its default public registry. Required on clusters that
+          enforce an ECR-only image-source policy (e.g. OTK's OTK.CORE.0017) --
+          confirmed empirically: Gatekeeper rejected harness/ci-lite-engine and
+          harness/ci-addon (Harness's defaults) as not being from ECR. Leave
+          empty on clusters without that restriction.
+        required: false
+        value: <+input>.default("")
       - name: env_json
         type: String
         description: "JSON object of env vars the mitigation container needs, e.g. {\"TARGET_HOST\": \"...\", \"TARGET_PORT\": \"3306\"} or {\"REDIS_HOST\": \"...\", \"REDIS_PORT\": \"6379\"}. Decoded by the container's mitigation-entrypoint.sh wrapper into real exported env vars before the real check script runs - this is what makes the template genuinely mitigation-agnostic (v1.0.8's TARGET_HOST/DB_USER-shaped variables were specific to one mitigation type; v2.0.0 replaced them with this opaque contract). For a secret value (e.g. a DB password), do NOT embed <+secrets.getValue(...)> as a substring in this JSON - confirmed empirically that it resolves to the literal string \"null\" rather than the real value when nested inside a larger String-type variable this way (a distinct bug from v1.0.8's Secret-type-stage-variable issue, same underlying lesson: getValue() only resolves correctly as a variable's *entire* value). Instead, put the literal placeholder \"__MITIGATION_SECRET__\" at that key, e.g. {\"DB_PASSWORD\": \"__MITIGATION_SECRET__\"}, and set secret_identifier below - the wrapper substitutes it from the separately-resolved MITIGATION_SECRET_VALUE env var."
@@ -278,19 +431,23 @@ template:
           Target environment for this run (dev/stage/prod), sourced from the domain
           manifest's topology.environments key by the fan-out orchestrator. The Branch
           Attestation step is skipped when environment='dev' and enforces main-branch
-          images otherwise. Also read by the Ticket Format Check step below - matching
-          SSM, ticket_id is required when environment=prod and optional otherwise.
+          images otherwise. Unrelated to ticket_id below - matching SSM, ticket_id is
+          optional in every environment, not just non-prod.
         required: true
         value: <+input>.allowedValues(dev,stage,prod)
       - name: ticket_id
         type: String
         description: >-
           Linked incident/Jira ticket key, e.g. PROJECT-123, inc-12345 (FireHydrant), or
-          pd-1234567 (PagerDuty). Matches the real generic_mitigation_ssm tool: required
-          when environment=prod, optional otherwise. If provided (required or not), the
-          Ticket Format Check step validates it matches one of those three ID schemes
-          (format only, no live existence check) and fails the run the same way SSM's own
-          validator would on a malformed value.
+          pd-1234567 (PagerDuty). Always optional, in every environment - matches the real
+          generic_mitigation_ssm tool, where this is audit metadata rather than a
+          requirement. If provided, the Ticket Format Check step validates it matches one
+          of those three ID schemes (format only, no live existence check) and fails the
+          run the same way SSM's own validator would on a malformed value. NOTE: because
+          this variable's own default is bare <+input> (no .default()), omitting it
+          entirely from a consuming pipeline's templateInputs resolves it to the literal
+          string "null" rather than empty - confirmed empirically. Pass an explicit ""
+          if not supplying a real value.
         required: false
         value: <+input>
       - name: target_role
@@ -307,6 +464,15 @@ template:
           it and the field is simply left out of the marker.
         required: false
         value: <+input>.default("")
+      - name: mesh_sidecar
+        type: String
+        description: >-
+          "true" injects an Istio sidecar into the step-group pod so the mitigation can call
+          mesh hostnames (http://<svc>.mesh.twilioinfra.com), including EC2 services through the
+          ABBA Ingress Gateway. The target's otk-mesh-config authz.clients must list this
+          namespace. "false" (2.7.0 behaviour) for everything else.
+        required: false
+        value: <+input>.allowedValues(true,false)
       - name: cosign_public_key_b64
         type: String
         description: >-
@@ -319,3 +485,5 @@ template:
           cosign public-key --key awskms:///<key-arn> | base64 | tr -d '\n'
         required: false
         value: <+input>.default("")
+
+

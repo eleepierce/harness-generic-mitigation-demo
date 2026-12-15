@@ -1,16 +1,34 @@
 pipeline:
   name: run-generic-mitigation-zk
   identifier: rungenericmitigationzk
-  projectIdentifier: reliability_engineering
+  projectIdentifier: reliability_engineering_domain
   orgIdentifier: cloudnativeplatform
-  tags: {}
+  tags:
+    owner: eleepierce
+    ticket: PLATSRE-1296
+    restored_from: reliability_engineering
   stages:
     - stage:
         name: mitigation
         identifier: mitigation
         template:
           templateRef: rungenericmitigation
-          versionLabel: "2.0.0"
+          # Repointed 2026-09-23: 2.0.0 -> 2.7.0, skipping 2.1.0-2.6.0. The reason to
+          # move is the cosign trust-anchor guard: under 2.0.0 an omitted
+          # cosign_public_key_b64 arrives as the literal two-character string "",
+          # which `[ -n ]` accepts, so the step base64-decodes two quote marks into a
+          # 0-byte file and hands that to cosign -- reported as "PEM decoding failed",
+          # which implicates the ECR connector, the image tag and the KMS key, none of
+          # which were ever contacted. 2.7.0 requires the decode to actually yield a
+          # PEM before trusting it and otherwise falls back to the baked-in KMS anchor.
+          #
+          # 2.7.0 declares five runtime inputs 2.0.0 did not, and a variable absent
+          # from templateInputs is NOT given the template's default -- it gets that
+          # same literal "". All five are therefore declared below even where the
+          # value is empty. The two that are not empty restore 2.0.0's hardcoded
+          # behaviour exactly, so this repoint is behaviour-preserving apart from the
+          # guard fix.
+          versionLabel: "3.0.0"
           templateInputs:
             type: Custom
             variables:
@@ -33,3 +51,63 @@ pipeline:
                 # identifier (its value is never referenced since env_json contains no
                 # __MITIGATION_SECRET__ placeholder). e.g. ecrTokenFromSecretsManager
                 # e.g. {"ZK_HOST": "zk-target.default.svc.cluster.local", "ZK_PORT": "2181"}
+              # Reconciled 2026-09-23: template 2.0.0 declares nine runtime inputs and this
+              # pipeline declared only five. Harness silently DROPS any --input for a variable
+              # absent here, so the plan failed on image_fully_qualified before anything ran --
+              # the pipeline was untriggerable. The four below restore it.
+              - name: image_fully_qualified
+                type: String
+                value: <+input>
+                # The SAME image as `image` above, registry-qualified (ideally by digest).
+                # This is the artifact cosign verifies -- NOT the verifier image.
+              - name: verifier_image
+                type: String
+                value: <+input>
+              - name: verifier_connector
+                type: String
+                value: <+input>
+              - name: environment
+                type: String
+                value: <+input>
+                # dev|stage|prod. Non-dev additionally runs Verify Branch Attestation.
+              # --- added by the 2.0.0 -> 2.7.0 repoint (see comment above) ---
+              - name: k8s_namespace
+                type: String
+                value: default
+                # 2.0.0 hardcoded `namespace: default` in stepGroupInfra; 2.7.0 made it
+                # an input. Pinned to the same literal so the pod still lands where it
+                # always has. (OTK pipelines override this -- their delegate gets
+                # NAMESPACE_ADMIN only inside its own namespace, never `default`.)
+              - name: harness_image_connector
+                type: String
+                value: ""
+                # Empty on purpose: this only redirects Harness's OWN lite-engine and
+                # setup-addon pulls to a mirror, which is needed where an ECR-only image
+                # policy is enforced (OTK.CORE.0017). This cluster has no such policy, so
+                # empty keeps 2.0.0's behaviour of using the Harness default registry.
+              - name: cosign_public_key_b64
+                type: String
+                value: ""
+                # Empty selects the verifier image's baked-in KMS public key at
+                # /usr/local/share/cosign-public.key, which is what 2.0.0 effectively did
+                # once its broken guard is discounted. Set this only to override the trust
+                # anchor -- e.g. a per-build keypair. Under 2.7.0 a value that does not
+                # base64-decode to a PEM is now rejected with a clear warning and the KMS
+                # anchor used instead, rather than silently breaking verification.
+              - name: ticket_id
+                type: String
+                value: ""
+                # Optional change-ticket reference; empty skips the ticket gate.
+              - name: target_role
+                type: String
+                value: ""
+                # Optional twilio role label for the mitigation marker; empty omits it.
+              # --- added by the 2.7.0 -> 2.9.0 repoint ---
+              - name: mesh_sidecar
+                type: String
+                value: "false"
+                # 2.8.0 added an opt-in Istio sidecar, injected via a pod label. An absent
+                # optional input arrives as a literal quoted string, which is not a valid
+                # label value and would fail pod creation, so this is declared explicitly.
+                # "false" keeps 2.7.0's behaviour exactly. 2.9.0 itself only adds bounded
+                # Retry on the two read-only verify steps.

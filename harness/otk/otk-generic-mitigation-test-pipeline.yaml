@@ -1,0 +1,87 @@
+pipeline:
+  name: otk-generic-mitigation-test
+  identifier: otkgenericmitigationtest
+  projectIdentifier: reliability_engineering_domain
+  orgIdentifier: cloudnativeplatform
+  tags:
+    owner: eleepierce
+    ticket: PLATSRE-1296
+    restored_from: reliability_engineering
+  stages:
+    - stage:
+        name: mitigation
+        identifier: mitigation
+        template:
+          templateRef: rungenericmitigation
+          # Repointed 2026-09-23: 2.6.0 -> 2.7.0. Same fourteen runtime inputs, so this
+          # is a version bump only. 2.7.0 hardens the cosign trust-anchor guard (an
+          # omitted cosign_public_key_b64 arrives as the literal two-character string
+          # "", which the old `[ -n ]` test accepted and then fed to base64 -d,
+          # handing cosign a 0-byte key file and a misleading "PEM decoding failed")
+          # and narrows the Springer log annotations from the whole pod to the
+          # mitigation container alone, keeping lite-engine's ~196 rows per run --
+          # which include the resolved step spec with account_key unmasked -- out of
+          # the shared ClickHouse table.
+          versionLabel: "3.0.0"
+          templateInputs:
+            type: Custom
+            variables:
+              - name: image
+                type: String
+                value: 018537234677.dkr.ecr.us-east-1.amazonaws.com/github.com/twilio-internal/harness-otk-poc/otk-mitigation-curl-mirror-v3:1.2.0-55
+              - name: image_fully_qualified
+                type: String
+                value: 018537234677.dkr.ecr.us-east-1.amazonaws.com/github.com/twilio-internal/harness-otk-poc/otk-mitigation-curl-mirror-v3:1.2.0-55
+              - name: docker_connector
+                type: String
+                value: otkpocecrirsa
+              - name: k8s_connector
+                type: String
+                value: harnessotkpocdelegatek8s
+              - name: k8s_namespace
+                type: String
+                value: harness-otk-poc
+              - name: harness_image_connector
+                type: String
+                value: otkecrharnessimagesfixed
+              - name: env_json
+                type: String
+                value: '{"TARGET_URL":"http://harness-otk-poc.harness-otk-poc.svc.cluster.local:8765/healthcheck"}'
+              - name: secret_identifier
+                type: String
+                value: harnessPocDbPasswordV2
+              - name: verifier_image
+                type: String
+                value: github.com/twilio-internal/harness-otk-poc/otk-mitigation-verifier:1.0.0-55
+              - name: verifier_connector
+                type: String
+                value: otkecrregistry
+              - name: environment
+                type: String
+                value: dev
+              - name: cosign_public_key_b64
+                type: String
+                value: ""
+              - name: ticket_id
+                type: String
+                value: ""
+              # Reconciled 2026-09-23: these are optional in the template (<+input>.default("")),
+              # but a variable ABSENT here does not get its default -- Harness passes the literal
+              # two-character string "" instead, which defeats every [ -n ] guard downstream.
+              # Declaring them explicitly is what makes the default actually apply.
+              - name: target_role
+                type: String
+                value: harness-otk-poc
+                # This pipeline is fixed-config (every other value is concrete), so the
+                # role is set here rather than left to the caller. harness-otk-poc is the
+                # app's actual twilio role -- chart/values.yaml sets twilhelm.twilio.role
+                # from appInfo.name, and redis-target.yaml annotates the same value -- so
+                # the invocation marker's com.twilio.role now matches what the workload
+                # it is mitigating reports. Was "", which emitted no role at all.
+              # --- added by the 2.7.0 -> 2.9.0 repoint ---
+              - name: mesh_sidecar
+                type: String
+                value: "false"
+                # Opt-in Istio sidecar added in 2.8.0; must be explicit because an absent
+                # optional input arrives as a literal quoted string (invalid label value).
+                # "false" preserves the previous behaviour.

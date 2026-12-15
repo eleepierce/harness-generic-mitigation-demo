@@ -1,0 +1,64 @@
+pipeline:
+  name: otk-abba-connectivity-test
+  identifier: otkabbaconnectivitytest
+  projectIdentifier: reliability_engineering_domain
+  orgIdentifier: cloudnativeplatform
+  description: OTK mitigation pod -> ABBA Ingress Gateway -> EC2 (tks-testing-httpbin, dev-us1). PLATSRE-1296.
+  tags:
+    owner: eleepierce
+    ticket: PLATSRE-1296
+  stages:
+    - stage:
+        name: mitigation
+        identifier: mitigation
+        template:
+          templateRef: rungenericmitigation
+          versionLabel: "3.0.0"
+          templateInputs:
+            type: Custom
+            variables:
+              - name: image
+                type: String
+                value: 018537234677.dkr.ecr.us-east-1.amazonaws.com/github.com/twilio-internal/harness-otk-poc/otk-mitigation-curl-mirror-v3:1.2.0-55
+              - name: image_fully_qualified
+                type: String
+                value: 018537234677.dkr.ecr.us-east-1.amazonaws.com/github.com/twilio-internal/harness-otk-poc/otk-mitigation-curl-mirror-v3:1.2.0-55
+              - name: docker_connector
+                type: String
+                value: otkpocecrirsa
+              - name: k8s_connector
+                type: String
+                value: harnessotkpocdelegatek8s
+              - name: k8s_namespace
+                type: String
+                value: harness-otk-poc
+              - name: harness_image_connector
+                type: String
+                value: otkecrharnessimagesfixed
+              - name: env_json
+                type: String
+                value: '{"TARGET_URL":"http://tks-testing-httpbin.mesh.twilioinfra.com/"}'
+              - name: secret_identifier
+                type: String
+                value: harnessPocDbPasswordV2
+              - name: verifier_image
+                type: String
+                value: github.com/twilio-internal/harness-otk-poc/otk-mitigation-verifier:1.0.0-55
+              - name: verifier_connector
+                type: String
+                value: otkecrregistry
+              - name: environment
+                type: String
+                value: dev
+              - name: cosign_public_key_b64
+                type: String
+                value: ""
+              - name: ticket_id
+                type: String
+                value: ""
+              - name: target_role
+                type: String
+                value: tks-testing
+              - name: mesh_sidecar
+                type: String
+                value: "true"
