@@ -30,7 +30,10 @@ pipeline:
                     type: KubernetesDirect
                     spec:
                       connectorRef: harnesspoceks
-                      namespace: default
+                      # Dedicated identity (infra/ecs-launcher-identity): this ServiceAccount maps to IAM role
+                      # harness-poc-ecs-mitigation-launcher through IRSA. The pod no longer uses the node role.
+                      namespace: ecs-mitigation-launcher
+                      serviceAccountName: ecs-mitigation-launcher
                   steps:
                     - step:
                         type: Run
@@ -72,7 +75,7 @@ pipeline:
                             echo "Verifying image signature: $IMAGE"
 
                             # cosign uses its own keychain, so register the ECR credential helper for this
-                            # registry host (it takes the pod's node-role credentials), as the K8s template does.
+                            # registry host (it takes the pod's IRSA credentials: role harness-poc-ecs-mitigation-launcher).
                             REGISTRY_HOST=$(echo "$IMAGE" | cut -d/ -f1)
                             export DOCKER_CONFIG=/tmp/.docker
                             mkdir -p "$DOCKER_CONFIG"
